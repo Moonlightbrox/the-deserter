@@ -1,4 +1,4 @@
-﻿# Unity text / YAML
+# Unity text / YAML
 *.cs diff=csharp text
 *.cginc text
 *.shader text
