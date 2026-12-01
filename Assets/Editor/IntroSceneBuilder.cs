@@ -1,0 +1,709 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using TheDeserter.Intro;
+using TheDeserter.Shared;
+using TMPro;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.EventSystems;
+using UnityEngine.InputSystem;
+using UnityEngine.InputSystem.UI;
+using UnityEngine.Rendering.Universal;
+using UnityEngine.UI;
+
+namespace TheDeserter.EditorTools
+{
+    /// <summary>
+    /// Menu: The Deserter/Setup Intro Scene.
+    /// Paints placeholder stills, writes IntroSequenceData, and builds IntroScene plus CityHub.
+    /// Safe to run again: scene files are rebuilt, asset GUIDs are kept, and edited captions stay.
+    /// </summary>
+    public static class IntroSceneBuilder
+    {
+        const string ArtFolder = "Assets/Art/Intro/Placeholders";
+        const string FontFolder = "Assets/Art/Intro/Fonts";
+        const string DataFolder = "Assets/Data/Intro";
+        const string FontPath = FontFolder + "/IntroCaptionSDF.asset";
+        const string DataPath = DataFolder + "/IntroSequenceData.asset";
+        const string IntroScenePath = "Assets/Scenes/IntroScene.unity";
+        const string CityHubScenePath = "Assets/Scenes/CityHub.unity";
+        const string InputActionsPath = "Assets/Settings/InputSystem_Actions.inputactions";
+        const float FadeSeconds = 0.6f;
+        const float CaptionPanelHeight = 248f;
+
+        static readonly string[] FrameFiles =
+        {
+            "Frame01_TheRoad.png",
+            "Frame02_TheCity.png",
+            "Frame03_Arrival.png",
+        };
+
+        static readonly string[] DefaultCaptions =
+        {
+            "1992. He deserted with nothing but the coat on his back.",
+            "Fog held the coast. Smoke marked the city.",
+            "He arrived empty-handed. The streets did not ask his name.",
+        };
+
+        [MenuItem("The Deserter/Setup Intro Scene", priority = 0)]
+        public static void SetupIntroScene()
+        {
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
+            {
+                EditorUtility.DisplayDialog(
+                    "The Deserter",
+                    "Exit Play mode, then run The Deserter/Setup Intro Scene again.",
+                    "OK");
+                return;
+            }
+
+            if (!EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo())
+                return;
+
+            try
+            {
+                EditorUtility.DisplayProgressBar("The Deserter", "Painting intro frames...", 0.1f);
+                EnsureFolder(ArtFolder);
+                EnsureFolder(FontFolder);
+                EnsureFolder(DataFolder);
+
+                Sprite white = WriteSprite(ArtFolder + "/UiWhite.png", IntroPlaceholderPainter.PaintWhitePng(), true);
+                Sprite[] frames =
+                {
+                    WriteSprite(ArtFolder + "/" + FrameFiles[0], IntroPlaceholderPainter.PaintRoadPng(), false),
+                    WriteSprite(ArtFolder + "/" + FrameFiles[1], IntroPlaceholderPainter.PaintCityPng(), false),
+                    WriteSprite(ArtFolder + "/" + FrameFiles[2], IntroPlaceholderPainter.PaintArrivalPng(), false),
+                };
+
+                if (white == null || frames[0] == null || frames[1] == null || frames[2] == null)
+                    throw new InvalidOperationException("Placeholder sprites did not import.");
+
+                EditorUtility.DisplayProgressBar("The Deserter", "Preparing caption font...", 0.35f);
+                TMP_FontAsset font = EnsureFont();
+                if (font == null)
+                    throw new InvalidOperationException("Could not create the intro caption font.");
+
+                EditorUtility.DisplayProgressBar("The Deserter", "Writing intro sequence...", 0.5f);
+                IntroSequenceData data = LoadOrCreateData(frames);
+
+                EditorUtility.DisplayProgressBar("The Deserter", "Building IntroScene...", 0.7f);
+                BuildIntroScene(data, font, white);
+
+                EditorUtility.DisplayProgressBar("The Deserter", "Building CityHub...", 0.85f);
+                BuildCityHub(font, white, frames[1]);
+
+                SetBuildScenes();
+                AssetDatabase.SaveAssets();
+                EditorSceneManager.OpenScene(IntroScenePath);
+
+                Debug.Log("[The Deserter] IntroScene is ready. Press Play to watch the three frames, then CityHub.");
+                EditorUtility.DisplayDialog(
+                    "The Deserter",
+                    "Intro sequence is ready.\n\nIntroScene plays three frames, then fades into CityHub.\nPress Play to preview.",
+                    "OK");
+            }
+            catch (Exception exception)
+            {
+                Debug.LogException(exception);
+                EditorUtility.DisplayDialog(
+                    "The Deserter",
+                    "Setup failed. See the Console for details.\n\n" + exception.Message,
+                    "OK");
+            }
+            finally
+            {
+                EditorUtility.ClearProgressBar();
+            }
+        }
+
+        static IntroSequenceData LoadOrCreateData(Sprite[] sprites)
+        {
+            var data = AssetDatabase.LoadAssetAtPath<IntroSequenceData>(DataPath);
+            if (data == null)
+            {
+                data = ScriptableObject.CreateInstance<IntroSequenceData>();
+                AssetDatabase.CreateAsset(data, DataPath);
+            }
+
+            var serialized = new SerializedObject(data);
+            SerializedProperty frames = serialized.FindProperty("frames");
+            if (frames.arraySize == 0)
+            {
+                frames.arraySize = sprites.Length;
+                for (int i = 0; i < sprites.Length; i++)
+                {
+                    SerializedProperty element = frames.GetArrayElementAtIndex(i);
+                    element.FindPropertyRelative("image").objectReferenceValue = sprites[i];
+                    element.FindPropertyRelative("caption").stringValue = DefaultCaptions[i];
+                    element.FindPropertyRelative("durationSeconds").floatValue = IntroFrame.DefaultDurationSeconds;
+                }
+            }
+            else
+            {
+                int count = Mathf.Min(frames.arraySize, sprites.Length);
+                for (int i = 0; i < count; i++)
+                {
+                    SerializedProperty image = frames.GetArrayElementAtIndex(i).FindPropertyRelative("image");
+                    if (image.objectReferenceValue == null)
+                        image.objectReferenceValue = sprites[i];
+                }
+            }
+
+            serialized.ApplyModifiedPropertiesWithoutUndo();
+            EditorUtility.SetDirty(data);
+            return data;
+        }
+
+        static void BuildIntroScene(IntroSequenceData data, TMP_FontAsset font, Sprite white)
+        {
+            EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            CreateWorldFoundation();
+            CreateEventSystem();
+
+            Canvas canvas = CreateCanvas("IntroCanvas");
+            Transform root = canvas.transform;
+
+            var host = new GameObject("Intro", typeof(RectTransform));
+            host.transform.SetParent(root, false);
+            Stretch(host.GetComponent<RectTransform>(), 0f, 0f, 0f, 0f);
+            var controller = host.AddComponent<IntroController>();
+
+            RectTransform artWell = ChildRect("Artwork", host.transform);
+            Stretch(artWell, 0f, 0f, 0f, 0f);
+            artWell.gameObject.AddComponent<RectMask2D>();
+
+            RectTransform stillRect = ChildRect("Still", artWell);
+            stillRect.anchorMin = stillRect.anchorMax = new Vector2(0.5f, 0.5f);
+            stillRect.pivot = new Vector2(0.5f, 0.5f);
+            stillRect.sizeDelta = Vector2.zero;
+            var artwork = stillRect.gameObject.AddComponent<Image>();
+            artwork.raycastTarget = false;
+            artwork.preserveAspect = false;
+            artwork.color = Color.white;
+            Sprite first = data.FrameCount > 0 && data.GetFrame(0).image != null
+                ? data.GetFrame(0).image
+                : null;
+            artwork.sprite = first;
+            var fitter = stillRect.gameObject.AddComponent<AspectRatioFitter>();
+            fitter.aspectMode = AspectRatioFitter.AspectMode.EnvelopeParent;
+            fitter.aspectRatio = first != null && first.rect.height > 0.01f
+                ? first.rect.width / first.rect.height
+                : 16f / 9f;
+
+            Image panel = SolidImage("CaptionPanel", host.transform, white, IntroPalette.Ui(IntroPalette.Ink, 0.94f));
+            RectTransform panelRect = panel.rectTransform;
+            panelRect.anchorMin = new Vector2(0f, 0f);
+            panelRect.anchorMax = new Vector2(1f, 0f);
+            panelRect.pivot = new Vector2(0.5f, 0f);
+            panelRect.sizeDelta = new Vector2(0f, CaptionPanelHeight);
+            panelRect.anchoredPosition = Vector2.zero;
+            panel.gameObject.AddComponent<SafeAreaInset>();
+
+            Image accent = SolidImage("Accent", panel.transform, white, IntroPalette.Ui(IntroPalette.Amber));
+            RectTransform accentRect = accent.rectTransform;
+            accentRect.anchorMin = new Vector2(0f, 1f);
+            accentRect.anchorMax = new Vector2(1f, 1f);
+            accentRect.pivot = new Vector2(0.5f, 1f);
+            accentRect.sizeDelta = new Vector2(0f, 3f);
+            accentRect.anchoredPosition = Vector2.zero;
+
+            string captionText = data.FrameCount > 0 ? data.GetFrame(0).caption : string.Empty;
+            TextMeshProUGUI caption = CreateText(
+                "Caption",
+                panel.transform,
+                font,
+                captionText ?? string.Empty,
+                34f,
+                IntroPalette.Ui(IntroPalette.Bone),
+                TextAlignmentOptions.Center,
+                true);
+            Stretch(caption.rectTransform, 72f, 22f, 72f, 28f);
+
+            Image track = SolidImage("ProgressTrack", panel.transform, white, IntroPalette.Ui(IntroPalette.Bone, 0.14f));
+            RectTransform trackRect = track.rectTransform;
+            trackRect.anchorMin = new Vector2(0f, 0f);
+            trackRect.anchorMax = new Vector2(1f, 0f);
+            trackRect.pivot = new Vector2(0.5f, 0f);
+            trackRect.sizeDelta = new Vector2(0f, 5f);
+            trackRect.anchoredPosition = Vector2.zero;
+
+            Image fill = SolidImage("ProgressFill", track.transform, white, IntroPalette.Ui(IntroPalette.Amber, 0.9f));
+            Stretch(fill.rectTransform, 0f, 0f, 0f, 0f);
+            fill.type = Image.Type.Filled;
+            fill.fillMethod = Image.FillMethod.Horizontal;
+            fill.fillOrigin = (int)Image.OriginHorizontal.Left;
+            fill.fillAmount = 0f;
+
+            Image fadeImage = SolidImage("FadeOverlay", host.transform, white, Color.black);
+            Stretch(fadeImage.rectTransform, 0f, 0f, 0f, 0f);
+            var fade = fadeImage.gameObject.AddComponent<CanvasGroup>();
+            fade.alpha = 0f;
+            fade.blocksRaycasts = false;
+            fade.interactable = false;
+
+            Image catcherImage = SolidImage("TapCatcher", host.transform, white, new Color(0f, 0f, 0f, 0f));
+            Stretch(catcherImage.rectTransform, 0f, 0f, 0f, 0f);
+            catcherImage.raycastTarget = true;
+            var input = catcherImage.gameObject.AddComponent<IntroAdvanceInput>();
+
+            var serialized = new SerializedObject(controller);
+            serialized.FindProperty("sequence").objectReferenceValue = data;
+            serialized.FindProperty("artwork").objectReferenceValue = artwork;
+            serialized.FindProperty("artworkFitter").objectReferenceValue = fitter;
+            serialized.FindProperty("caption").objectReferenceValue = caption;
+            serialized.FindProperty("progressFill").objectReferenceValue = fill;
+            serialized.FindProperty("fadeOverlay").objectReferenceValue = fade;
+            serialized.FindProperty("fadeSeconds").floatValue = FadeSeconds;
+            serialized.FindProperty("nextSceneName").stringValue = SceneNames.CityHub;
+            serialized.ApplyModifiedPropertiesWithoutUndo();
+
+            var inputSerialized = new SerializedObject(input);
+            inputSerialized.FindProperty("controller").objectReferenceValue = controller;
+            inputSerialized.ApplyModifiedPropertiesWithoutUndo();
+
+            Canvas.ForceUpdateCanvases();
+            if (!EditorSceneManager.SaveScene(EditorSceneManager.GetActiveScene(), IntroScenePath))
+                throw new InvalidOperationException("Could not save " + IntroScenePath + ".");
+        }
+
+        static void BuildCityHub(TMP_FontAsset font, Sprite white, Sprite backdrop)
+        {
+            EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            CreateWorldFoundation();
+            CreateEventSystem();
+
+            Canvas canvas = CreateCanvas("CityCanvas");
+            Transform root = canvas.transform;
+
+            if (backdrop != null)
+            {
+                RectTransform well = ChildRect("Artwork", root);
+                Stretch(well, 0f, 0f, 0f, 0f);
+                well.gameObject.AddComponent<RectMask2D>();
+                RectTransform still = ChildRect("Still", well);
+                still.anchorMin = still.anchorMax = new Vector2(0.5f, 0.5f);
+                still.pivot = new Vector2(0.5f, 0.5f);
+                still.sizeDelta = Vector2.zero;
+                var image = still.gameObject.AddComponent<Image>();
+                image.sprite = backdrop;
+                image.raycastTarget = false;
+                image.color = Color.white;
+                var fitter = still.gameObject.AddComponent<AspectRatioFitter>();
+                fitter.aspectMode = AspectRatioFitter.AspectMode.EnvelopeParent;
+                fitter.aspectRatio = backdrop.rect.height > 0.01f
+                    ? backdrop.rect.width / backdrop.rect.height
+                    : 16f / 9f;
+            }
+            else
+            {
+                Image background = SolidImage("Background", root, white, IntroPalette.Ui(IntroPalette.SlateShadow));
+                Stretch(background.rectTransform, 0f, 0f, 0f, 0f);
+            }
+
+            Image panel = SolidImage("TitlePanel", root, white, IntroPalette.Ui(IntroPalette.Ink, 0.92f));
+            RectTransform panelRect = panel.rectTransform;
+            panelRect.anchorMin = new Vector2(0.5f, 0.5f);
+            panelRect.anchorMax = new Vector2(0.5f, 0.5f);
+            panelRect.pivot = new Vector2(0.5f, 0.5f);
+            panelRect.sizeDelta = new Vector2(920f, 280f);
+            panelRect.anchoredPosition = new Vector2(0f, -20f);
+
+            Image rule = SolidImage("Rule", panel.transform, white, IntroPalette.Ui(IntroPalette.Amber));
+            RectTransform ruleRect = rule.rectTransform;
+            ruleRect.anchorMin = ruleRect.anchorMax = new Vector2(0.5f, 1f);
+            ruleRect.pivot = new Vector2(0.5f, 1f);
+            ruleRect.sizeDelta = new Vector2(72f, 3f);
+            ruleRect.anchoredPosition = new Vector2(0f, -36f);
+
+            TextMeshProUGUI year = CreateText(
+                "Year",
+                panel.transform,
+                font,
+                "1992",
+                22f,
+                IntroPalette.Ui(IntroPalette.Amber),
+                TextAlignmentOptions.Center,
+                false);
+            RectTransform yearRect = year.rectTransform;
+            yearRect.anchorMin = yearRect.anchorMax = new Vector2(0.5f, 1f);
+            yearRect.pivot = new Vector2(0.5f, 1f);
+            yearRect.sizeDelta = new Vector2(400f, 36f);
+            yearRect.anchoredPosition = new Vector2(0f, -52f);
+            year.characterSpacing = 8f;
+
+            TextMeshProUGUI title = CreateText(
+                "Title",
+                panel.transform,
+                font,
+                "THE CITY",
+                68f,
+                IntroPalette.Ui(IntroPalette.Bone),
+                TextAlignmentOptions.Center,
+                false);
+            RectTransform titleRect = title.rectTransform;
+            titleRect.anchorMin = titleRect.anchorMax = new Vector2(0.5f, 0.5f);
+            titleRect.pivot = new Vector2(0.5f, 0.5f);
+            titleRect.sizeDelta = new Vector2(840f, 90f);
+            titleRect.anchoredPosition = new Vector2(0f, 16f);
+            title.characterSpacing = 14f;
+
+            TextMeshProUGUI subtitle = CreateText(
+                "Subtitle",
+                panel.transform,
+                font,
+                "He has arrived. The city has not noticed.",
+                28f,
+                IntroPalette.Ui(IntroPalette.BoneDim),
+                TextAlignmentOptions.Center,
+                true);
+            RectTransform subtitleRect = subtitle.rectTransform;
+            subtitleRect.anchorMin = subtitleRect.anchorMax = new Vector2(0.5f, 0f);
+            subtitleRect.pivot = new Vector2(0.5f, 0f);
+            subtitleRect.sizeDelta = new Vector2(800f, 70f);
+            subtitleRect.anchoredPosition = new Vector2(0f, 36f);
+
+            Image fadeImage = SolidImage("FadeOverlay", root, white, Color.black);
+            Stretch(fadeImage.rectTransform, 0f, 0f, 0f, 0f);
+            var fade = fadeImage.gameObject.AddComponent<CanvasGroup>();
+            fade.alpha = 0f;
+            fade.blocksRaycasts = false;
+            fade.interactable = false;
+            var fadeIn = fadeImage.gameObject.AddComponent<SceneFadeIn>();
+            var serialized = new SerializedObject(fadeIn);
+            serialized.FindProperty("overlay").objectReferenceValue = fade;
+            serialized.FindProperty("duration").floatValue = FadeSeconds;
+            serialized.ApplyModifiedPropertiesWithoutUndo();
+
+            if (!EditorSceneManager.SaveScene(EditorSceneManager.GetActiveScene(), CityHubScenePath))
+                throw new InvalidOperationException("Could not save " + CityHubScenePath + ".");
+        }
+
+        static void SetBuildScenes()
+        {
+            AssetDatabase.Refresh();
+            var ordered = new List<EditorBuildSettingsScene>
+            {
+                new EditorBuildSettingsScene(IntroScenePath, true),
+                new EditorBuildSettingsScene(CityHubScenePath, true),
+            };
+
+            foreach (EditorBuildSettingsScene scene in EditorBuildSettings.scenes)
+            {
+                if (scene == null || string.IsNullOrEmpty(scene.path))
+                    continue;
+                if (scene.path == IntroScenePath || scene.path == CityHubScenePath)
+                    continue;
+                ordered.Add(scene);
+            }
+
+            EditorBuildSettings.scenes = ordered.ToArray();
+        }
+
+        static void CreateWorldFoundation()
+        {
+            var cameraObject = new GameObject("Main Camera");
+            cameraObject.tag = "MainCamera";
+            var camera = cameraObject.AddComponent<Camera>();
+            camera.orthographic = true;
+            camera.orthographicSize = 5.4f;
+            camera.clearFlags = CameraClearFlags.SolidColor;
+            camera.backgroundColor = IntroPalette.Ui(IntroPalette.Ink);
+            camera.nearClipPlane = 0.3f;
+            camera.farClipPlane = 100f;
+            camera.transform.position = new Vector3(0f, 0f, -10f);
+            cameraObject.AddComponent<AudioListener>();
+            if (cameraObject.GetComponent<UniversalAdditionalCameraData>() == null)
+                cameraObject.AddComponent<UniversalAdditionalCameraData>();
+
+            var lightObject = new GameObject("Global Light 2D");
+            var light = lightObject.AddComponent<Light2D>();
+            light.lightType = Light2D.LightType.Global;
+            light.intensity = 1f;
+            light.color = Color.white;
+        }
+
+        static void CreateEventSystem()
+        {
+            var eventObject = new GameObject(
+                "EventSystem",
+                typeof(EventSystem),
+                typeof(InputSystemUIInputModule),
+                typeof(UiPointerModule));
+            var module = eventObject.GetComponent<InputSystemUIInputModule>();
+            WireUiActions(module);
+        }
+
+        static void WireUiActions(InputSystemUIInputModule module)
+        {
+            var actions = AssetDatabase.LoadAssetAtPath<InputActionAsset>(InputActionsPath);
+            if (actions == null)
+            {
+                module.AssignDefaultActions();
+                return;
+            }
+
+            InputActionReference point = FindUiReference(actions, "Point");
+            InputActionReference click = FindUiReference(actions, "Click");
+            if (point == null || click == null)
+            {
+                module.AssignDefaultActions();
+                return;
+            }
+
+            module.actionsAsset = actions;
+            module.point = point;
+            module.leftClick = click;
+            AssignIfFound(actions, "RightClick", reference => module.rightClick = reference);
+            AssignIfFound(actions, "MiddleClick", reference => module.middleClick = reference);
+            AssignIfFound(actions, "ScrollWheel", reference => module.scrollWheel = reference);
+            AssignIfFound(actions, "Navigate", reference => module.move = reference);
+            AssignIfFound(actions, "Submit", reference => module.submit = reference);
+            AssignIfFound(actions, "Cancel", reference => module.cancel = reference);
+            AssignIfFound(actions, "TrackedDevicePosition", reference => module.trackedDevicePosition = reference);
+            AssignIfFound(actions, "TrackedDeviceOrientation", reference => module.trackedDeviceOrientation = reference);
+        }
+
+        static void AssignIfFound(InputActionAsset actions, string actionName, Action<InputActionReference> assign)
+        {
+            InputActionReference reference = FindUiReference(actions, actionName);
+            if (reference != null)
+                assign(reference);
+        }
+
+        static InputActionReference FindUiReference(InputActionAsset actions, string actionName)
+        {
+            string path = AssetDatabase.GetAssetPath(actions);
+            UnityEngine.Object[] assets = AssetDatabase.LoadAllAssetsAtPath(path);
+            for (int i = 0; i < assets.Length; i++)
+            {
+                var reference = assets[i] as InputActionReference;
+                if (reference == null || reference.action == null || reference.action.actionMap == null)
+                    continue;
+                if (reference.action.actionMap.name == "UI" && reference.action.name == actionName)
+                    return reference;
+            }
+
+            return null;
+        }
+
+        static Canvas CreateCanvas(string name)
+        {
+            var canvasObject = new GameObject(name, typeof(RectTransform));
+            var canvas = canvasObject.AddComponent<Canvas>();
+            canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+            canvas.pixelPerfect = false;
+            canvas.additionalShaderChannels =
+                AdditionalCanvasShaderChannels.TexCoord1
+                | AdditionalCanvasShaderChannels.Normal
+                | AdditionalCanvasShaderChannels.Tangent;
+
+            var scaler = canvasObject.AddComponent<CanvasScaler>();
+            scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+            scaler.referenceResolution = new Vector2(1920f, 1080f);
+            scaler.screenMatchMode = CanvasScaler.ScreenMatchMode.MatchWidthOrHeight;
+            scaler.matchWidthOrHeight = 0.5f;
+            scaler.referencePixelsPerUnit = 100f;
+
+            canvasObject.AddComponent<GraphicRaycaster>();
+            Stretch(canvasObject.GetComponent<RectTransform>(), 0f, 0f, 0f, 0f);
+            return canvas;
+        }
+
+        static Image SolidImage(string name, Transform parent, Sprite sprite, Color color)
+        {
+            var imageObject = new GameObject(name, typeof(RectTransform));
+            imageObject.transform.SetParent(parent, false);
+            var image = imageObject.AddComponent<Image>();
+            image.sprite = sprite;
+            image.color = color;
+            image.raycastTarget = false;
+            return image;
+        }
+
+        static TextMeshProUGUI CreateText(
+            string name,
+            Transform parent,
+            TMP_FontAsset font,
+            string text,
+            float size,
+            Color color,
+            TextAlignmentOptions alignment,
+            bool wrap)
+        {
+            var textObject = new GameObject(name, typeof(RectTransform));
+            textObject.transform.SetParent(parent, false);
+            var label = textObject.AddComponent<TextMeshProUGUI>();
+            label.font = font;
+            label.text = text;
+            label.fontSize = size;
+            label.color = color;
+            label.alignment = alignment;
+            label.enableWordWrapping = wrap;
+            label.richText = false;
+            label.raycastTarget = false;
+            label.overflowMode = TextOverflowModes.Ellipsis;
+            if (wrap)
+            {
+                label.enableAutoSizing = true;
+                label.fontSizeMin = 22f;
+                label.fontSizeMax = size;
+            }
+
+            return label;
+        }
+
+        static RectTransform ChildRect(string name, Transform parent)
+        {
+            var child = new GameObject(name, typeof(RectTransform));
+            child.transform.SetParent(parent, false);
+            return child.GetComponent<RectTransform>();
+        }
+
+        static void Stretch(RectTransform rect, float left, float bottom, float right, float top)
+        {
+            rect.anchorMin = Vector2.zero;
+            rect.anchorMax = Vector2.one;
+            rect.offsetMin = new Vector2(left, bottom);
+            rect.offsetMax = new Vector2(-right, -top);
+            rect.pivot = new Vector2(0.5f, 0.5f);
+        }
+
+        static TMP_FontAsset EnsureFont()
+        {
+            var existing = AssetDatabase.LoadAssetAtPath<TMP_FontAsset>(FontPath);
+            if (existing != null)
+                return existing;
+
+            string[] guids = AssetDatabase.FindAssets("LiberationSans SDF t:TMP_FontAsset");
+            if (guids.Length > 0)
+            {
+                var liberation = AssetDatabase.LoadAssetAtPath<TMP_FontAsset>(AssetDatabase.GUIDToAssetPath(guids[0]));
+                if (liberation != null)
+                    return liberation;
+            }
+
+            Font source = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
+            if (source == null)
+                return null;
+
+            TMP_FontAsset fontAsset = TMP_FontAsset.CreateFontAsset(
+                source,
+                90,
+                9,
+                UnityEngine.TextCore.LowLevel.GlyphRenderMode.SDFAA,
+                1024,
+                1024,
+                UnityEngine.TextCore.LowLevel.AtlasPopulationMode.Dynamic,
+                true);
+            if (fontAsset == null)
+                return null;
+
+            fontAsset.name = "IntroCaptionSDF";
+            if (fontAsset.material == null || fontAsset.atlasTextures == null || fontAsset.atlasTextures.Length == 0)
+                throw new InvalidOperationException("TextMeshPro did not create a caption font atlas.");
+
+            try
+            {
+                fontAsset.TryAddCharacters(PrintableAscii(), out string missing);
+                if (!string.IsNullOrEmpty(missing))
+                    Debug.LogWarning("[The Deserter] Caption font is missing glyphs: " + missing);
+            }
+            catch (Exception exception)
+            {
+                Debug.LogWarning("[The Deserter] Caption glyphs will be added on first use. " + exception.Message);
+            }
+
+            AssetDatabase.CreateAsset(fontAsset, FontPath);
+            if (fontAsset.atlasTextures != null)
+            {
+                for (int i = 0; i < fontAsset.atlasTextures.Length; i++)
+                {
+                    Texture2D atlas = fontAsset.atlasTextures[i];
+                    if (atlas == null || AssetDatabase.Contains(atlas))
+                        continue;
+
+                    atlas.name = fontAsset.name + " Atlas " + i;
+                    atlas.hideFlags = HideFlags.None;
+                    AssetDatabase.AddObjectToAsset(atlas, fontAsset);
+                }
+            }
+
+            if (fontAsset.material != null && !AssetDatabase.Contains(fontAsset.material))
+            {
+                fontAsset.material.name = fontAsset.name + " Material";
+                fontAsset.material.hideFlags = HideFlags.None;
+                AssetDatabase.AddObjectToAsset(fontAsset.material, fontAsset);
+            }
+
+            EditorUtility.SetDirty(fontAsset);
+            AssetDatabase.SaveAssets();
+            return fontAsset;
+        }
+
+        static string PrintableAscii()
+        {
+            var builder = new StringBuilder(95);
+            for (int code = 32; code <= 126; code++)
+                builder.Append((char)code);
+            return builder.ToString();
+        }
+
+        static Sprite WriteSprite(string assetPath, byte[] png, bool pointFilter)
+        {
+            string absolute = Path.Combine(Directory.GetParent(Application.dataPath).FullName, assetPath);
+            Directory.CreateDirectory(Path.GetDirectoryName(absolute));
+            File.WriteAllBytes(absolute, png);
+            AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceUpdate);
+
+            var importer = AssetImporter.GetAtPath(assetPath) as TextureImporter;
+            if (importer == null)
+                return null;
+
+            importer.textureType = TextureImporterType.Sprite;
+            importer.spriteImportMode = SpriteImportMode.Single;
+            importer.mipmapEnabled = false;
+            importer.alphaIsTransparency = true;
+            importer.alphaSource = TextureImporterAlphaSource.FromInput;
+            importer.sRGBTexture = true;
+            importer.npotScale = TextureImporterNPOTScale.None;
+            importer.wrapMode = TextureWrapMode.Clamp;
+            importer.filterMode = pointFilter ? FilterMode.Point : FilterMode.Bilinear;
+            importer.textureCompression = TextureImporterCompression.Uncompressed;
+            importer.maxTextureSize = 2048;
+            importer.isReadable = false;
+            importer.spritePixelsPerUnit = 100f;
+
+            var settings = new TextureImporterSettings();
+            importer.ReadTextureSettings(settings);
+            settings.spriteMode = (int)SpriteImportMode.Single;
+            settings.spriteMeshType = SpriteMeshType.FullRect;
+            settings.spriteExtrude = 0;
+            settings.spriteGenerateFallbackPhysicsOutline = false;
+            settings.spriteAlignment = (int)SpriteAlignment.Center;
+            settings.spritePivot = new Vector2(0.5f, 0.5f);
+            settings.mipmapEnabled = false;
+            settings.alphaIsTransparency = true;
+            settings.readable = false;
+            settings.filterMode = pointFilter ? FilterMode.Point : FilterMode.Bilinear;
+            settings.wrapMode = TextureWrapMode.Clamp;
+            importer.SetTextureSettings(settings);
+            importer.SaveAndReimport();
+            return AssetDatabase.LoadAssetAtPath<Sprite>(assetPath);
+        }
+
+        static void EnsureFolder(string assetPath)
+        {
+            if (AssetDatabase.IsValidFolder(assetPath))
+                return;
+
+            string parent = Path.GetDirectoryName(assetPath).Replace('\\', '/');
+            string name = Path.GetFileName(assetPath);
+            if (!AssetDatabase.IsValidFolder(parent))
+                EnsureFolder(parent);
+            AssetDatabase.CreateFolder(parent, name);
+        }
+    }
+}
