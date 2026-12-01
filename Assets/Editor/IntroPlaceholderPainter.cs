@@ -1,5 +1,4 @@
 using UnityEngine;
-using UnityEngine.ImageConversion;
 
 namespace TheDeserter.EditorTools
 {
@@ -322,7 +321,9 @@ namespace TheDeserter.EditorTools
         static byte[] Encode(Raster raster)
         {
             Texture2D texture = raster.ToTexture();
-            byte[] png = texture.EncodeToPNG();
+            // ImageConversion is a static class in UnityEngine, not a namespace.
+            // The texture stays readable: Apply is called with makeNoLongerReadable false.
+            byte[] png = UnityEngine.ImageConversion.EncodeToPNG(texture);
             Object.DestroyImmediate(texture);
             return png;
         }
