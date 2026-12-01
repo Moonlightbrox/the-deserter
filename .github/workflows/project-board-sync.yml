@@ -1,0 +1,387 @@
+# When a status label is applied, move that issue's Project v2 Status column
+# to match and remove the other status labels so only one is ever present.
+#
+#   draft       -> Draft
+#   backlog     -> Backlog
+#   in-progress -> In Progress
+#
+# The project is taken from the issue's project items. If Auto-add has not
+# attached the issue yet, the issue is added to the first open Project v2
+# on the repository owner's user account. PROJECT_TOKEN is a classic PAT
+# with the project scope. Label edits use the workflow token.
+
+name: Project board status sync
+
+on:
+  issues:
+    types: [labeled]
+
+# Later label events for the same issue wait, so two runs cannot edit
+# its labels at the same time. A newer queued run replaces one that has
+# not started yet.
+concurrency:
+  group: project-board-sync-${{ github.repository }}-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  sync-status:
+    name: Move project Status
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # contains() compares strings without regard to case.
+    if: ${{ contains(fromJSON('["draft","backlog","in-progress"]'), github.event.label.name) }}
+    permissions:
+      issues: write
+    env:
+      GH_PROMPT_DISABLED: "1"
+      PROJECT_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      ISSUE_NODE_ID: ${{ github.event.issue.node_id }}
+      ISSUE_NUMBER: ${{ github.event.issue.number }}
+      LABEL_NAME: ${{ github.event.label.name }}
+      REPO: ${{ github.repository }}
+      OWNER: ${{ github.repository_owner }}
+    steps:
+      - name: Set project Status and clear the other status labels
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if ! command -v gh >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+            echo "The runner must provide both gh and jq." >&2
+            exit 1
+          fi
+
+          : "${PROJECT_TOKEN:?PROJECT_TOKEN secret is empty. Add a classic PAT with the project scope.}"
+          : "${GITHUB_TOKEN:?GITHUB_TOKEN is missing.}"
+          : "${ISSUE_NODE_ID:?Issue node id is missing.}"
+          : "${ISSUE_NUMBER:?Issue number is missing.}"
+          : "${LABEL_NAME:?Label name is missing.}"
+          : "${REPO:?Repository is missing.}"
+          : "${OWNER:?Repository owner is missing.}"
+
+          label_lc="$(printf '%s' "$LABEL_NAME" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+          case "$label_lc" in
+            draft) STATUS_NAME="Draft" ;;
+            backlog) STATUS_NAME="Backlog" ;;
+            in-progress) STATUS_NAME="In Progress" ;;
+            *)
+              echo "Label '${LABEL_NAME}' is not a status label; nothing to do."
+              exit 0
+              ;;
+          esac
+
+          # GitHub usernames are a single letter or start/end with a letter or digit.
+          if [[ ! "$OWNER" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$ ]]; then
+            echo "Refusing to query projects for unexpected owner '${OWNER}'." >&2
+            exit 1
+          fi
+
+          echo "Syncing issue #${ISSUE_NUMBER} label '${LABEL_NAME}' to project Status '${STATUS_NAME}'."
+
+          ITEMS_QUERY=$(cat <<'EOF'
+          query($id: ID!) {
+            node(id: $id) {
+              ... on Issue {
+                projectItems(first: 100) {
+                  nodes {
+                    id
+                    project {
+                      id
+                      number
+                      title
+                      closed
+                    }
+                  }
+                }
+              }
+            }
+          }
+          EOF
+          )
+
+          # user(login: "<repository owner>") { projectsV2(first: 10) }
+          PROJECTS_QUERY=$(cat <<EOF
+          query {
+            user(login: "${OWNER}") {
+              projectsV2(first: 10) {
+                nodes {
+                  id
+                  number
+                  title
+                  closed
+                }
+              }
+            }
+          }
+          EOF
+          )
+
+          FIELDS_QUERY=$(cat <<'EOF'
+          query($id: ID!) {
+            node(id: $id) {
+              ... on ProjectV2 {
+                fields(first: 100) {
+                  nodes {
+                    ... on ProjectV2SingleSelectField {
+                      id
+                      name
+                      options {
+                        id
+                        name
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          EOF
+          )
+
+          ADD_QUERY=$(cat <<'EOF'
+          mutation($projectId: ID!, $contentId: ID!) {
+            addProjectV2ItemById(input: { projectId: $projectId, contentId: $contentId }) {
+              item {
+                id
+              }
+            }
+          }
+          EOF
+          )
+
+          UPDATE_QUERY=$(cat <<'EOF'
+          mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
+            updateProjectV2ItemFieldValue(
+              input: {
+                projectId: $projectId
+                itemId: $itemId
+                fieldId: $fieldId
+                value: { singleSelectOptionId: $optionId }
+              }
+            ) {
+              projectV2Item {
+                id
+              }
+            }
+          }
+          EOF
+          )
+
+          redact() {
+            printf '%s\n' "${1//${PROJECT_TOKEN}/***REDACTED***}"
+          }
+
+          graphql_or_die() {
+            local response status
+            set +e
+            response="$(GH_TOKEN="$PROJECT_TOKEN" gh api graphql "$@")"
+            status=$?
+            set -e
+            if [[ "$status" -ne 0 ]]; then
+              echo "GraphQL request failed (exit ${status})." >&2
+              redact "$response" >&2
+              exit 1
+            fi
+            if ! jq -e . >/dev/null 2>&1 <<<"$response"; then
+              echo "GraphQL response was not JSON." >&2
+              redact "$response" >&2
+              exit 1
+            fi
+            if jq -e '(.errors // []) | length > 0' >/dev/null <<<"$response"; then
+              echo "GraphQL request returned errors:" >&2
+              redact "$(jq -c '.errors' <<<"$response")" >&2
+              exit 1
+            fi
+            printf '%s\n' "$response"
+          }
+
+          set_status() {
+            local project_id="$1"
+            local item_id="$2"
+            local project_title="$3"
+            local fields_json field_id option_id field_names option_names updated updated_id
+
+            fields_json="$(graphql_or_die -f query="$FIELDS_QUERY" -f id="$project_id")"
+            field_id="$(jq -r '
+              [ .data.node.fields.nodes[]?
+                | select(.name == "Status" and .options != null)
+              ][0].id // ""
+            ' <<<"$fields_json")"
+            if [[ -z "$field_id" ]]; then
+              field_names="$(jq -r '
+                [ .data.node.fields.nodes[]? | .name // empty | select(length > 0) ] | join(", ")
+              ' <<<"$fields_json")"
+              echo "Project '${project_title}' has no single-select field named Status. Fields: ${field_names:-<none>}" >&2
+              exit 1
+            fi
+
+            option_id="$(jq -r --arg status "$STATUS_NAME" '
+              [ .data.node.fields.nodes[]?
+                | select(.name == "Status" and .options != null)
+                | .options[]?
+                | select(.name == $status)
+              ][0].id // ""
+            ' <<<"$fields_json")"
+            if [[ -z "$option_id" ]]; then
+              option_names="$(jq -r --arg id "$field_id" '
+                [ .data.node.fields.nodes[]?
+                  | select(.id == $id)
+                  | .options[]?.name
+                ] | join(", ")
+              ' <<<"$fields_json")"
+              echo "Project '${project_title}' Status field has no option named '${STATUS_NAME}'. Options: ${option_names:-<none>}" >&2
+              exit 1
+            fi
+
+            updated="$(graphql_or_die \
+              -f query="$UPDATE_QUERY" \
+              -f projectId="$project_id" \
+              -f itemId="$item_id" \
+              -f fieldId="$field_id" \
+              -f optionId="$option_id")"
+            updated_id="$(jq -r '.data.updateProjectV2ItemFieldValue.projectV2Item.id // ""' <<<"$updated")"
+            if [[ -z "$updated_id" ]]; then
+              echo "Status update for project '${project_title}' did not return a project item." >&2
+              exit 1
+            fi
+            echo "Set project '${project_title}' item ${item_id} to Status '${STATUS_NAME}'."
+          }
+
+          add_to_first_open_project() {
+            local projects_json project_id project_title item_id add_json add_status
+            echo "Issue #${ISSUE_NUMBER} is not on a project yet. Using the first open project for ${OWNER}."
+            projects_json="$(graphql_or_die -f query="$PROJECTS_QUERY")"
+
+            if jq -e '.data.user == null' >/dev/null <<<"$projects_json"; then
+              echo "GitHub user '${OWNER}' was not found. Project discovery uses that user's Project v2 boards." >&2
+              exit 1
+            fi
+
+            project_id="$(jq -r '
+              [ .data.user.projectsV2.nodes[]? | select(.closed == false) ][0].id // ""
+            ' <<<"$projects_json")"
+            project_title="$(jq -r '
+              [ .data.user.projectsV2.nodes[]? | select(.closed == false) ][0].title // ""
+            ' <<<"$projects_json")"
+            if [[ -z "$project_id" ]]; then
+              echo "No open Project v2 found among the first 10 projects for user ${OWNER}." >&2
+              echo "Projects seen: $(jq -r '
+                [ .data.user.projectsV2.nodes[]?
+                  | "\(.number // "?"):\(.title // "") closed=\(.closed)"
+                ] | join("; ")
+              ' <<<"$projects_json")" >&2
+              echo "Confirm PROJECT_TOKEN is a classic PAT with the project scope and can read those projects." >&2
+              exit 1
+            fi
+
+            echo "Adding issue #${ISSUE_NUMBER} to project '${project_title}'."
+            set +e
+            add_json="$(GH_TOKEN="$PROJECT_TOKEN" gh api graphql \
+              -f query="$ADD_QUERY" \
+              -f projectId="$project_id" \
+              -f contentId="$ISSUE_NODE_ID")"
+            add_status=$?
+            set -e
+
+            item_id=""
+            if [[ "$add_status" -eq 0 ]] && jq -e '(.errors // []) | length == 0' >/dev/null <<<"$add_json"; then
+              item_id="$(jq -r '.data.addProjectV2ItemById.item.id // ""' <<<"$add_json")"
+            fi
+
+            # Auto-add can land the issue between the read and this mutation.
+            if [[ -z "$item_id" ]]; then
+              echo "addProjectV2ItemById did not return a new item; reading project items again."
+              items_json="$(graphql_or_die -f query="$ITEMS_QUERY" -f id="$ISSUE_NODE_ID")"
+              item_id="$(jq -r --arg pid "$project_id" '
+                [ (.data.node.projectItems.nodes // [])[]
+                  | select(.project.id == $pid)
+                  | .id
+                ][0] // ""
+              ' <<<"$items_json")"
+            fi
+            if [[ -z "$item_id" ]]; then
+              echo "Failed to add issue #${ISSUE_NUMBER} to project '${project_title}'." >&2
+              redact "$add_json" >&2
+              exit 1
+            fi
+
+            set_status "$project_id" "$item_id" "$project_title"
+          }
+
+          remove_other_status_labels() {
+            local labels_json names name name_lc
+            local -a remove_names
+            labels_json="$(GH_TOKEN="$GITHUB_TOKEN" gh issue view "$ISSUE_NUMBER" --repo "$REPO" --json labels)"
+            if ! jq -e '.labels | type == "array"' >/dev/null <<<"$labels_json"; then
+              echo "Could not read labels for issue #${ISSUE_NUMBER}." >&2
+              exit 1
+            fi
+            names="$(jq -r '.labels[].name' <<<"$labels_json")"
+            remove_names=()
+            while IFS= read -r name; do
+              [[ -z "$name" ]] && continue
+              name_lc="$(printf '%s' "$name" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+              case "$name_lc" in
+                draft|backlog|in-progress)
+                  if [[ "$name_lc" != "$label_lc" ]]; then
+                    remove_names+=("$name")
+                  fi
+                  ;;
+              esac
+            done <<<"$names"
+
+            if [[ ${#remove_names[@]} -eq 0 ]]; then
+              echo "No other status labels to remove."
+              return 0
+            fi
+
+            for name in "${remove_names[@]}"; do
+              echo "Removing status label '${name}' from issue #${ISSUE_NUMBER}."
+              GH_TOKEN="$GITHUB_TOKEN" gh issue edit "$ISSUE_NUMBER" --repo "$REPO" --remove-label "$name"
+            done
+          }
+
+          items_json="$(graphql_or_die -f query="$ITEMS_QUERY" -f id="$ISSUE_NODE_ID")"
+          targets_json="$(jq -c '
+            def simplify:
+              {
+                itemId: .id,
+                projectId: .project.id,
+                projectTitle: (.project.title // ""),
+                closed: (.project.closed // false)
+              };
+            (.data.node.projectItems.nodes // [])
+            | map(select(. != null and .project != null) | simplify) as $all
+            | ($all | map(select(.closed == false))) as $open
+            | if ($open | length) > 0 then $open else $all end
+          ' <<<"$items_json")"
+          raw_count="$(jq -r '[(.data.node.projectItems.nodes // [])[] | select(. != null)] | length' <<<"$items_json")"
+          target_count="$(jq -r 'length' <<<"$targets_json")"
+
+          if [[ "$raw_count" -eq 0 ]]; then
+            add_to_first_open_project
+          elif [[ "$target_count" -eq 0 ]]; then
+            echo "Issue #${ISSUE_NUMBER} has project items, but none included a readable project." >&2
+            exit 1
+          else
+            target_lines="$(jq -c '.[]' <<<"$targets_json")"
+            updated_count=0
+            while IFS= read -r target; do
+              [[ -z "$target" ]] && continue
+              if [[ "$(jq -r '.closed' <<<"$target")" == "true" ]]; then
+                echo "Project '$(jq -r '.projectTitle' <<<"$target")' is closed; updating it because the issue is not on an open project."
+              fi
+              set_status \
+                "$(jq -r '.projectId' <<<"$target")" \
+                "$(jq -r '.itemId' <<<"$target")" \
+                "$(jq -r '.projectTitle' <<<"$target")"
+              updated_count=$((updated_count + 1))
+            done <<<"$target_lines"
+            if [[ "$updated_count" -ne "$target_count" ]]; then
+              echo "Updated ${updated_count} of ${target_count} project items for issue #${ISSUE_NUMBER}." >&2
+              exit 1
+            fi
+          fi
+
+          remove_other_status_labels
