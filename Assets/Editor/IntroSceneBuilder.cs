@@ -541,7 +541,7 @@ namespace TheDeserter.EditorTools
             label.fontSize = size;
             label.color = color;
             label.alignment = alignment;
-            label.enableWordWrapping = wrap;
+            label.textWrappingMode = wrap ? TextWrappingModes.Normal : TextWrappingModes.NoWrap;
             label.richText = false;
             label.raycastTarget = false;
             label.overflowMode = TextOverflowModes.Ellipsis;
