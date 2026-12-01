@@ -596,7 +596,7 @@ namespace TheDeserter.EditorTools
                 UnityEngine.TextCore.LowLevel.GlyphRenderMode.SDFAA,
                 1024,
                 1024,
-                UnityEngine.TextCore.LowLevel.AtlasPopulationMode.Dynamic,
+                TMPro.AtlasPopulationMode.Dynamic,
                 true);
             if (fontAsset == null)
                 return null;
@@ -681,7 +681,7 @@ namespace TheDeserter.EditorTools
             settings.spriteMode = (int)SpriteImportMode.Single;
             settings.spriteMeshType = SpriteMeshType.FullRect;
             settings.spriteExtrude = 0;
-            settings.spriteGenerateFallbackPhysicsOutline = false;
+            settings.spriteGenerateFallbackPhysicsShape = false;
             settings.spriteAlignment = (int)SpriteAlignment.Center;
             settings.spritePivot = new Vector2(0.5f, 0.5f);
             settings.mipmapEnabled = false;
