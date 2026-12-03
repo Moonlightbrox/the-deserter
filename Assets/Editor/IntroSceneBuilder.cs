@@ -33,6 +33,10 @@ namespace TheDeserter.EditorTools
         const string InputActionsPath = "Assets/Settings/InputSystem_Actions.inputactions";
         const float FadeSeconds = 0.6f;
         const float CaptionPanelHeight = 248f;
+        const string ResumePrefKey = "TheDeserter.ResumeIntroSetup";
+
+        static bool waitingForTmpImport;
+        static bool buildQueued;
 
         static readonly string[] FrameFiles =
         {
@@ -48,6 +52,29 @@ namespace TheDeserter.EditorTools
             "He arrived empty-handed. The streets did not ask his name.",
         };
 
+        [InitializeOnLoadMethod]
+        static void ResumeIntroSetupAfterReload()
+        {
+            if (!EditorPrefs.HasKey(ResumePrefKey))
+                return;
+
+            long ticks;
+            if (!long.TryParse(EditorPrefs.GetString(ResumePrefKey), out ticks))
+            {
+                EditorPrefs.DeleteKey(ResumePrefKey);
+                return;
+            }
+
+            var started = new DateTime(ticks, DateTimeKind.Utc);
+            if ((DateTime.UtcNow - started).TotalMinutes > 10d)
+            {
+                EditorPrefs.DeleteKey(ResumePrefKey);
+                return;
+            }
+
+            QueueBuild();
+        }
+
         [MenuItem("The Deserter/Setup Intro Scene", priority = 0)]
         public static void SetupIntroScene()
         {
@@ -60,7 +87,112 @@ namespace TheDeserter.EditorTools
                 return;
             }
 
+            if (waitingForTmpImport)
+            {
+                EditorUtility.DisplayDialog(
+                    "The Deserter",
+                    "TextMesh Pro essentials are still importing. Setup continues when that finishes.",
+                    "OK");
+                return;
+            }
+
             if (!EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo())
+                return;
+
+            // CreateFontAsset returns null on a fresh project: Shader.Find("TextMeshPro/Distance Field")
+            // fails until TMP Essential Resources have been imported into Assets.
+            if (FindExistingTmpFont() == null && !AssetDatabase.IsValidFolder("Assets/TextMesh Pro"))
+            {
+                string package = FindTmpEssentialsPackage();
+                if (!string.IsNullOrEmpty(package))
+                {
+                    BeginTmpEssentialsImport(package);
+                    return;
+                }
+
+                Debug.LogWarning(
+                    "[The Deserter] TMP Essential Resources were not found beside com.unity.ugui. Captions will use Unity UI text.");
+            }
+
+            BuildScenes();
+        }
+
+        static void BeginTmpEssentialsImport(string packagePath)
+        {
+            waitingForTmpImport = true;
+            EditorPrefs.SetString(ResumePrefKey, DateTime.UtcNow.Ticks.ToString());
+            AssetDatabase.importPackageCompleted -= OnTmpEssentialsImported;
+            AssetDatabase.importPackageFailed -= OnTmpEssentialsFailed;
+            AssetDatabase.importPackageCancelled -= OnTmpEssentialsCancelled;
+            AssetDatabase.importPackageCompleted += OnTmpEssentialsImported;
+            AssetDatabase.importPackageFailed += OnTmpEssentialsFailed;
+            AssetDatabase.importPackageCancelled += OnTmpEssentialsCancelled;
+            Debug.Log("[The Deserter] Importing TextMesh Pro Essential Resources from " + packagePath);
+            AssetDatabase.ImportPackage(packagePath.Replace('\\', '/'), false);
+        }
+
+        static void OnTmpEssentialsImported(string packageName)
+        {
+            if (!waitingForTmpImport)
+                return;
+
+            waitingForTmpImport = false;
+            UnhookTmpImport();
+            Debug.Log("[The Deserter] Imported TextMesh Pro resources from " + packageName);
+            AssetDatabase.Refresh();
+            QueueBuild();
+        }
+
+        static void OnTmpEssentialsFailed(string packageName, string errorMessage)
+        {
+            if (!waitingForTmpImport)
+                return;
+
+            waitingForTmpImport = false;
+            UnhookTmpImport();
+            Debug.LogWarning(
+                "[The Deserter] Could not import TextMesh Pro essentials from " + packageName
+                + " (" + errorMessage + "). Captions will use Unity UI text.");
+            QueueBuild();
+        }
+
+        static void OnTmpEssentialsCancelled(string packageName)
+        {
+            if (!waitingForTmpImport)
+                return;
+
+            waitingForTmpImport = false;
+            UnhookTmpImport();
+            Debug.LogWarning(
+                "[The Deserter] TextMesh Pro essentials import was cancelled (" + packageName
+                + "). Captions will use Unity UI text.");
+            QueueBuild();
+        }
+
+        static void UnhookTmpImport()
+        {
+            AssetDatabase.importPackageCompleted -= OnTmpEssentialsImported;
+            AssetDatabase.importPackageFailed -= OnTmpEssentialsFailed;
+            AssetDatabase.importPackageCancelled -= OnTmpEssentialsCancelled;
+        }
+
+        static void QueueBuild()
+        {
+            if (buildQueued)
+                return;
+
+            buildQueued = true;
+            EditorApplication.delayCall += () =>
+            {
+                buildQueued = false;
+                BuildScenes();
+            };
+        }
+
+        static void BuildScenes()
+        {
+            EditorPrefs.DeleteKey(ResumePrefKey);
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
                 return;
 
             try
@@ -83,17 +215,21 @@ namespace TheDeserter.EditorTools
 
                 EditorUtility.DisplayProgressBar("The Deserter", "Preparing caption font...", 0.35f);
                 TMP_FontAsset font = EnsureFont();
-                if (font == null)
-                    throw new InvalidOperationException("Could not create the intro caption font.");
+                Font uiFont = font == null ? ResolveUiFont() : null;
+                if (font == null && uiFont == null)
+                {
+                    throw new InvalidOperationException(
+                        "Could not create the intro caption font. TextMesh Pro has no distance-field shader, and no UI font was available.");
+                }
 
                 EditorUtility.DisplayProgressBar("The Deserter", "Writing intro sequence...", 0.5f);
                 IntroSequenceData data = LoadOrCreateData(frames);
 
                 EditorUtility.DisplayProgressBar("The Deserter", "Building IntroScene...", 0.7f);
-                BuildIntroScene(data, font, white);
+                BuildIntroScene(data, font, uiFont, white);
 
                 EditorUtility.DisplayProgressBar("The Deserter", "Building CityHub...", 0.85f);
-                BuildCityHub(font, white, frames[1]);
+                BuildCityHub(font, uiFont, white, frames[1]);
 
                 SetBuildScenes();
                 AssetDatabase.SaveAssets();
@@ -157,7 +293,7 @@ namespace TheDeserter.EditorTools
             return data;
         }
 
-        static void BuildIntroScene(IntroSequenceData data, TMP_FontAsset font, Sprite white)
+        static void BuildIntroScene(IntroSequenceData data, TMP_FontAsset font, Font uiFont, Sprite white)
         {
             EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
             CreateWorldFoundation();
@@ -211,16 +347,17 @@ namespace TheDeserter.EditorTools
             accentRect.anchoredPosition = Vector2.zero;
 
             string captionText = data.FrameCount > 0 ? data.GetFrame(0).caption : string.Empty;
-            TextMeshProUGUI caption = CreateText(
+            BuiltCaption caption = CreateText(
                 "Caption",
                 panel.transform,
                 font,
+                uiFont,
                 captionText ?? string.Empty,
                 34f,
                 IntroPalette.Ui(IntroPalette.Bone),
                 TextAlignmentOptions.Center,
                 true);
-            Stretch(caption.rectTransform, 72f, 22f, 72f, 28f);
+            Stretch(caption.Rect, 72f, 22f, 72f, 28f);
 
             Image track = SolidImage("ProgressTrack", panel.transform, white, IntroPalette.Ui(IntroPalette.Bone, 0.14f));
             RectTransform trackRect = track.rectTransform;
@@ -253,7 +390,8 @@ namespace TheDeserter.EditorTools
             serialized.FindProperty("sequence").objectReferenceValue = data;
             serialized.FindProperty("artwork").objectReferenceValue = artwork;
             serialized.FindProperty("artworkFitter").objectReferenceValue = fitter;
-            serialized.FindProperty("caption").objectReferenceValue = caption;
+            serialized.FindProperty("caption").objectReferenceValue = caption.TextMesh;
+            serialized.FindProperty("legacyCaption").objectReferenceValue = caption.UiText;
             serialized.FindProperty("progressFill").objectReferenceValue = fill;
             serialized.FindProperty("fadeOverlay").objectReferenceValue = fade;
             serialized.FindProperty("fadeSeconds").floatValue = FadeSeconds;
@@ -269,7 +407,7 @@ namespace TheDeserter.EditorTools
                 throw new InvalidOperationException("Could not save " + IntroScenePath + ".");
         }
 
-        static void BuildCityHub(TMP_FontAsset font, Sprite white, Sprite backdrop)
+        static void BuildCityHub(TMP_FontAsset font, Font uiFont, Sprite white, Sprite backdrop)
         {
             EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
             CreateWorldFoundation();
@@ -318,48 +456,51 @@ namespace TheDeserter.EditorTools
             ruleRect.sizeDelta = new Vector2(72f, 3f);
             ruleRect.anchoredPosition = new Vector2(0f, -36f);
 
-            TextMeshProUGUI year = CreateText(
+            BuiltCaption year = CreateText(
                 "Year",
                 panel.transform,
                 font,
+                uiFont,
                 "1992",
                 22f,
                 IntroPalette.Ui(IntroPalette.Amber),
                 TextAlignmentOptions.Center,
                 false);
-            RectTransform yearRect = year.rectTransform;
+            RectTransform yearRect = year.Rect;
             yearRect.anchorMin = yearRect.anchorMax = new Vector2(0.5f, 1f);
             yearRect.pivot = new Vector2(0.5f, 1f);
             yearRect.sizeDelta = new Vector2(400f, 36f);
             yearRect.anchoredPosition = new Vector2(0f, -52f);
             year.characterSpacing = 8f;
 
-            TextMeshProUGUI title = CreateText(
+            BuiltCaption title = CreateText(
                 "Title",
                 panel.transform,
                 font,
+                uiFont,
                 "THE CITY",
                 68f,
                 IntroPalette.Ui(IntroPalette.Bone),
                 TextAlignmentOptions.Center,
                 false);
-            RectTransform titleRect = title.rectTransform;
+            RectTransform titleRect = title.Rect;
             titleRect.anchorMin = titleRect.anchorMax = new Vector2(0.5f, 0.5f);
             titleRect.pivot = new Vector2(0.5f, 0.5f);
             titleRect.sizeDelta = new Vector2(840f, 90f);
             titleRect.anchoredPosition = new Vector2(0f, 16f);
             title.characterSpacing = 14f;
 
-            TextMeshProUGUI subtitle = CreateText(
+            BuiltCaption subtitle = CreateText(
                 "Subtitle",
                 panel.transform,
                 font,
+                uiFont,
                 "He has arrived. The city has not noticed.",
                 28f,
                 IntroPalette.Ui(IntroPalette.BoneDim),
                 TextAlignmentOptions.Center,
                 true);
-            RectTransform subtitleRect = subtitle.rectTransform;
+            RectTransform subtitleRect = subtitle.Rect;
             subtitleRect.anchorMin = subtitleRect.anchorMax = new Vector2(0.5f, 0f);
             subtitleRect.pivot = new Vector2(0.5f, 0f);
             subtitleRect.sizeDelta = new Vector2(800f, 70f);
@@ -523,10 +664,11 @@ namespace TheDeserter.EditorTools
             return image;
         }
 
-        static TextMeshProUGUI CreateText(
+        static BuiltCaption CreateText(
             string name,
             Transform parent,
-            TMP_FontAsset font,
+            TMP_FontAsset tmpFont,
+            Font uiFont,
             string text,
             float size,
             Color color,
@@ -535,24 +677,49 @@ namespace TheDeserter.EditorTools
         {
             var textObject = new GameObject(name, typeof(RectTransform));
             textObject.transform.SetParent(parent, false);
-            var label = textObject.AddComponent<TextMeshProUGUI>();
-            label.font = font;
-            label.text = text;
-            label.fontSize = size;
-            label.color = color;
-            label.alignment = alignment;
-            label.textWrappingMode = wrap ? TextWrappingModes.Normal : TextWrappingModes.NoWrap;
-            label.richText = false;
-            label.raycastTarget = false;
-            label.overflowMode = TextOverflowModes.Ellipsis;
-            if (wrap)
+            var built = new BuiltCaption();
+            if (tmpFont != null)
             {
-                label.enableAutoSizing = true;
-                label.fontSizeMin = 22f;
-                label.fontSizeMax = size;
+                var label = textObject.AddComponent<TextMeshProUGUI>();
+                label.font = tmpFont;
+                label.text = text;
+                label.fontSize = size;
+                label.color = color;
+                label.alignment = alignment;
+                label.textWrappingMode = wrap ? TextWrappingModes.Normal : TextWrappingModes.NoWrap;
+                label.richText = false;
+                label.raycastTarget = false;
+                label.overflowMode = TextOverflowModes.Ellipsis;
+                if (wrap)
+                {
+                    label.enableAutoSizing = true;
+                    label.fontSizeMin = 22f;
+                    label.fontSizeMax = size;
+                }
+
+                built.TextMesh = label;
+                return built;
             }
 
-            return label;
+            var ui = textObject.AddComponent<Text>();
+            ui.font = uiFont;
+            ui.text = text;
+            ui.fontSize = Mathf.RoundToInt(size);
+            ui.color = color;
+            ui.alignment = TextAnchor.MiddleCenter;
+            ui.horizontalOverflow = wrap ? HorizontalWrapMode.Wrap : HorizontalWrapMode.Overflow;
+            ui.verticalOverflow = VerticalWrapMode.Truncate;
+            ui.supportRichText = false;
+            ui.raycastTarget = false;
+            if (wrap)
+            {
+                ui.resizeTextForBestFit = true;
+                ui.resizeTextMinSize = 22;
+                ui.resizeTextMaxSize = Mathf.Max(22, Mathf.RoundToInt(size));
+            }
+
+            built.UiText = ui;
+            return built;
         }
 
         static RectTransform ChildRect(string name, Transform parent)
@@ -571,21 +738,104 @@ namespace TheDeserter.EditorTools
             rect.pivot = new Vector2(0.5f, 0.5f);
         }
 
-        static TMP_FontAsset EnsureFont()
+        static TMP_FontAsset FindExistingTmpFont()
         {
             var existing = AssetDatabase.LoadAssetAtPath<TMP_FontAsset>(FontPath);
             if (existing != null)
                 return existing;
 
             string[] guids = AssetDatabase.FindAssets("LiberationSans SDF t:TMP_FontAsset");
-            if (guids.Length > 0)
+            for (int i = 0; i < guids.Length; i++)
             {
-                var liberation = AssetDatabase.LoadAssetAtPath<TMP_FontAsset>(AssetDatabase.GUIDToAssetPath(guids[0]));
+                var liberation = AssetDatabase.LoadAssetAtPath<TMP_FontAsset>(AssetDatabase.GUIDToAssetPath(guids[i]));
                 if (liberation != null)
                     return liberation;
             }
 
-            Font source = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
+            return null;
+        }
+
+        static bool HasDistanceFieldShader()
+        {
+            string[] guids = AssetDatabase.FindAssets("t:Shader TMP_SDF");
+            for (int i = 0; i < guids.Length; i++)
+                AssetDatabase.LoadAssetAtPath<Shader>(AssetDatabase.GUIDToAssetPath(guids[i]));
+
+            return Shader.Find("TextMeshPro/Distance Field") != null
+                || Shader.Find("TextMeshPro/Mobile/Distance Field") != null;
+        }
+
+        static string FindTmpEssentialsPackage()
+        {
+            var roots = new List<string>();
+            UnityEditor.PackageManager.PackageInfo[] packages = UnityEditor.PackageManager.PackageInfo.GetAllRegisteredPackages();
+            for (int i = 0; i < packages.Length; i++)
+            {
+                UnityEditor.PackageManager.PackageInfo package = packages[i];
+                if (package != null && package.name == "com.unity.ugui" && !string.IsNullOrEmpty(package.resolvedPath))
+                    roots.Add(package.resolvedPath);
+            }
+
+            if (!string.IsNullOrEmpty(EditorApplication.applicationContentsPath))
+            {
+                roots.Add(Path.Combine(
+                    EditorApplication.applicationContentsPath,
+                    "Resources",
+                    "PackageManager",
+                    "BuiltInPackages",
+                    "com.unity.ugui"));
+            }
+
+            for (int i = 0; i < roots.Count; i++)
+            {
+                if (string.IsNullOrEmpty(roots[i]) || !Directory.Exists(roots[i]))
+                    continue;
+
+                string[] matches;
+                try
+                {
+                    matches = Directory.GetFiles(roots[i], "*Essential*.unitypackage", SearchOption.AllDirectories);
+                }
+                catch (Exception exception)
+                {
+                    Debug.LogWarning("[The Deserter] Could not search " + roots[i] + " for TMP essentials. " + exception.Message);
+                    continue;
+                }
+
+                for (int m = 0; m < matches.Length; m++)
+                {
+                    if (Path.GetFileName(matches[m]).IndexOf("TMP", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return matches[m];
+                }
+            }
+
+            return null;
+        }
+
+        static Font ResolveUiFont()
+        {
+            Font builtin = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
+            if (builtin != null)
+                return builtin;
+
+            return Font.CreateDynamicFontFromOSFont(new[] { "Segoe UI", "Arial", "Liberation Sans" }, 90);
+        }
+
+        static TMP_FontAsset EnsureFont()
+        {
+            TMP_FontAsset existing = FindExistingTmpFont();
+            if (existing != null)
+                return existing;
+
+            if (!HasDistanceFieldShader())
+            {
+                Debug.LogWarning(
+                    "[The Deserter] TMP_FontAsset.CreateFontAsset needs TextMeshPro/Distance Field. "
+                    + "That shader is not in the project until TMP Essential Resources are imported.");
+                return null;
+            }
+
+            Font source = ResolveUiFont();
             if (source == null)
                 return null;
 
@@ -599,11 +849,18 @@ namespace TheDeserter.EditorTools
                 TMPro.AtlasPopulationMode.Dynamic,
                 true);
             if (fontAsset == null)
+            {
+                Debug.LogWarning("[The Deserter] TMP_FontAsset.CreateFontAsset returned null.");
                 return null;
+            }
 
             fontAsset.name = "IntroCaptionSDF";
             if (fontAsset.material == null || fontAsset.atlasTextures == null || fontAsset.atlasTextures.Length == 0)
-                throw new InvalidOperationException("TextMeshPro did not create a caption font atlas.");
+            {
+                Debug.LogWarning("[The Deserter] TextMesh Pro did not create a caption font atlas.");
+                UnityEngine.Object.DestroyImmediate(fontAsset);
+                return null;
+            }
 
             try
             {
@@ -704,6 +961,26 @@ namespace TheDeserter.EditorTools
             if (!AssetDatabase.IsValidFolder(parent))
                 EnsureFolder(parent);
             AssetDatabase.CreateFolder(parent, name);
+        }
+
+        sealed class BuiltCaption
+        {
+            public TMP_Text TextMesh;
+            public Text UiText;
+
+            public RectTransform Rect
+            {
+                get { return TextMesh != null ? TextMesh.rectTransform : UiText.rectTransform; }
+            }
+
+            public float characterSpacing
+            {
+                set
+                {
+                    if (TextMesh != null)
+                        TextMesh.characterSpacing = value;
+                }
+            }
         }
     }
 }

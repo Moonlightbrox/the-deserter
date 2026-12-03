@@ -22,6 +22,7 @@ namespace TheDeserter.Intro
         [SerializeField] Image artwork;
         [SerializeField] AspectRatioFitter artworkFitter;
         [SerializeField] TMP_Text caption;
+        [SerializeField] Text legacyCaption;
         [SerializeField] Image progressFill;
         [SerializeField] CanvasGroup fadeOverlay;
 
@@ -141,8 +142,11 @@ namespace TheDeserter.Intro
             if (artworkFitter != null && frame.image != null && frame.image.rect.height > 0.01f)
                 artworkFitter.aspectRatio = frame.image.rect.width / frame.image.rect.height;
 
+            string value = frame.caption ?? string.Empty;
             if (caption != null)
-                caption.text = frame.caption ?? string.Empty;
+                caption.text = value;
+            if (legacyCaption != null)
+                legacyCaption.text = value;
         }
 
         void SetProgress(float value)
