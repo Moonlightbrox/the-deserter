@@ -18,12 +18,13 @@ namespace TheDeserter.EditorTools
 {
     /// <summary>
     /// Menu: The Deserter/Setup Intro Scene.
-    /// Paints placeholder stills, writes IntroSequenceData, and builds IntroScene plus CityHub.
-    /// Safe to run again: scene files are rebuilt, asset GUIDs are kept, and edited captions stay.
+    /// Wires the shipped intro stills, writes IntroSequenceData, and builds IntroScene plus CityHub.
+    /// Safe to run again: scene files are rebuilt and the sequence asset is updated in place.
     /// </summary>
     public static class IntroSceneBuilder
     {
-        const string ArtFolder = "Assets/Art/Intro/Placeholders";
+        const string ArtFolder = "Assets/Art/Intro";
+        const string PlaceholderFolder = "Assets/Art/Intro/Placeholders";
         const string FontFolder = "Assets/Art/Intro/Fonts";
         const string DataFolder = "Assets/Data/Intro";
         const string FontPath = FontFolder + "/IntroCaptionSDF.asset";
@@ -38,18 +39,25 @@ namespace TheDeserter.EditorTools
         static bool waitingForTmpImport;
         static bool buildQueued;
 
+        const string LogoFile = "Logo_TheDeserter.png";
+        const float LogoDelaySeconds = 1.4f;
+        const float LogoFadeSeconds = 0.8f;
+        const int LogoFrameIndex = 2;
+
         static readonly string[] FrameFiles =
         {
-            "Frame01_TheRoad.png",
-            "Frame02_TheCity.png",
-            "Frame03_Arrival.png",
+            "Frame01_CityBefore.png",
+            "Frame02_CityWar.png",
+            "Frame03_DeserterVan.png",
+            "Frame04_NewCity.png",
         };
 
         static readonly string[] DefaultCaptions =
         {
-            "1992. He deserted with nothing but the coat on his back.",
-            "Fog held the coast. Smoke marked the city.",
-            "He arrived empty-handed. The streets did not ask his name.",
+            "Our city wasn't perfect. But it was ours.",
+            "Until those pigs from the north came.",
+            "I fought for it. But there are no winners in war. So I ran\u2014and became...",
+            "A new border. A new city. Nothing left to my name\u2014time to start over.",
         };
 
         [InitializeOnLoadMethod]
@@ -197,21 +205,16 @@ namespace TheDeserter.EditorTools
 
             try
             {
-                EditorUtility.DisplayProgressBar("The Deserter", "Painting intro frames...", 0.1f);
-                EnsureFolder(ArtFolder);
+                EditorUtility.DisplayProgressBar("The Deserter", "Loading intro art...", 0.1f);
+                EnsureFolder(PlaceholderFolder);
                 EnsureFolder(FontFolder);
                 EnsureFolder(DataFolder);
 
-                Sprite white = WriteSprite(ArtFolder + "/UiWhite.png", IntroPlaceholderPainter.PaintWhitePng(), true);
-                Sprite[] frames =
-                {
-                    WriteSprite(ArtFolder + "/" + FrameFiles[0], IntroPlaceholderPainter.PaintRoadPng(), false),
-                    WriteSprite(ArtFolder + "/" + FrameFiles[1], IntroPlaceholderPainter.PaintCityPng(), false),
-                    WriteSprite(ArtFolder + "/" + FrameFiles[2], IntroPlaceholderPainter.PaintArrivalPng(), false),
-                };
-
-                if (white == null || frames[0] == null || frames[1] == null || frames[2] == null)
-                    throw new InvalidOperationException("Placeholder sprites did not import.");
+                Sprite white = LoadOrCreateWhiteSprite();
+                Sprite[] frames = new Sprite[FrameFiles.Length];
+                for (int i = 0; i < FrameFiles.Length; i++)
+                    frames[i] = LoadArtSprite(ArtFolder + "/" + FrameFiles[i]);
+                Sprite logo = LoadArtSprite(ArtFolder + "/" + LogoFile);
 
                 EditorUtility.DisplayProgressBar("The Deserter", "Preparing caption font...", 0.35f);
                 TMP_FontAsset font = EnsureFont();
@@ -223,22 +226,22 @@ namespace TheDeserter.EditorTools
                 }
 
                 EditorUtility.DisplayProgressBar("The Deserter", "Writing intro sequence...", 0.5f);
-                IntroSequenceData data = LoadOrCreateData(frames);
+                IntroSequenceData data = LoadOrCreateData(frames, logo);
 
                 EditorUtility.DisplayProgressBar("The Deserter", "Building IntroScene...", 0.7f);
                 BuildIntroScene(data, font, uiFont, white);
 
                 EditorUtility.DisplayProgressBar("The Deserter", "Building CityHub...", 0.85f);
-                BuildCityHub(font, uiFont, white, frames[1]);
+                BuildCityHub(font, uiFont, white, frames[frames.Length - 1]);
 
                 SetBuildScenes();
                 AssetDatabase.SaveAssets();
                 EditorSceneManager.OpenScene(IntroScenePath);
 
-                Debug.Log("[The Deserter] IntroScene is ready. Press Play to watch the three frames, then CityHub.");
+                Debug.Log("[The Deserter] IntroScene is ready. Press Play to watch the four frames, then CityHub.");
                 EditorUtility.DisplayDialog(
                     "The Deserter",
-                    "Intro sequence is ready.\n\nIntroScene plays three frames, then fades into CityHub.\nPress Play to preview.",
+                    "Intro sequence is ready.\n\nIntroScene plays four frames. The title fades in on the third.\nPress Play to preview.",
                     "OK");
             }
             catch (Exception exception)
@@ -255,7 +258,7 @@ namespace TheDeserter.EditorTools
             }
         }
 
-        static IntroSequenceData LoadOrCreateData(Sprite[] sprites)
+        static IntroSequenceData LoadOrCreateData(Sprite[] sprites, Sprite logo)
         {
             var data = AssetDatabase.LoadAssetAtPath<IntroSequenceData>(DataPath);
             if (data == null)
@@ -266,26 +269,17 @@ namespace TheDeserter.EditorTools
 
             var serialized = new SerializedObject(data);
             SerializedProperty frames = serialized.FindProperty("frames");
-            if (frames.arraySize == 0)
+            frames.arraySize = sprites.Length;
+            for (int i = 0; i < sprites.Length; i++)
             {
-                frames.arraySize = sprites.Length;
-                for (int i = 0; i < sprites.Length; i++)
-                {
-                    SerializedProperty element = frames.GetArrayElementAtIndex(i);
-                    element.FindPropertyRelative("image").objectReferenceValue = sprites[i];
-                    element.FindPropertyRelative("caption").stringValue = DefaultCaptions[i];
-                    element.FindPropertyRelative("durationSeconds").floatValue = IntroFrame.DefaultDurationSeconds;
-                }
-            }
-            else
-            {
-                int count = Mathf.Min(frames.arraySize, sprites.Length);
-                for (int i = 0; i < count; i++)
-                {
-                    SerializedProperty image = frames.GetArrayElementAtIndex(i).FindPropertyRelative("image");
-                    if (image.objectReferenceValue == null)
-                        image.objectReferenceValue = sprites[i];
-                }
+                SerializedProperty element = frames.GetArrayElementAtIndex(i);
+                element.FindPropertyRelative("image").objectReferenceValue = sprites[i];
+                element.FindPropertyRelative("caption").stringValue = DefaultCaptions[i];
+                element.FindPropertyRelative("durationSeconds").floatValue = IntroFrame.DefaultDurationSeconds;
+                bool showLogo = i == LogoFrameIndex;
+                element.FindPropertyRelative("overlay").objectReferenceValue = showLogo ? logo : null;
+                element.FindPropertyRelative("overlayDelaySeconds").floatValue = showLogo ? LogoDelaySeconds : 0f;
+                element.FindPropertyRelative("overlayFadeSeconds").floatValue = LogoFadeSeconds;
             }
 
             serialized.ApplyModifiedPropertiesWithoutUndo();
@@ -328,6 +322,27 @@ namespace TheDeserter.EditorTools
             fitter.aspectRatio = first != null && first.rect.height > 0.01f
                 ? first.rect.width / first.rect.height
                 : 16f / 9f;
+
+            RectTransform overlayWell = ChildRect("FrameOverlay", host.transform);
+            Stretch(overlayWell, 0f, 0f, 0f, 0f);
+            overlayWell.gameObject.AddComponent<RectMask2D>();
+            var overlayGroup = overlayWell.gameObject.AddComponent<CanvasGroup>();
+            overlayGroup.alpha = 0f;
+            overlayGroup.blocksRaycasts = false;
+            overlayGroup.interactable = false;
+
+            RectTransform overlayRect = ChildRect("Overlay", overlayWell);
+            overlayRect.anchorMin = overlayRect.anchorMax = new Vector2(0.5f, 0.5f);
+            overlayRect.pivot = new Vector2(0.5f, 0.5f);
+            overlayRect.sizeDelta = Vector2.zero;
+            var frameOverlay = overlayRect.gameObject.AddComponent<Image>();
+            frameOverlay.raycastTarget = false;
+            frameOverlay.preserveAspect = false;
+            frameOverlay.color = Color.white;
+            frameOverlay.enabled = false;
+            var overlayFitter = overlayRect.gameObject.AddComponent<AspectRatioFitter>();
+            overlayFitter.aspectMode = AspectRatioFitter.AspectMode.EnvelopeParent;
+            overlayFitter.aspectRatio = 16f / 9f;
 
             Image panel = SolidImage("CaptionPanel", host.transform, white, IntroPalette.Ui(IntroPalette.Ink, 0.94f));
             RectTransform panelRect = panel.rectTransform;
@@ -390,6 +405,9 @@ namespace TheDeserter.EditorTools
             serialized.FindProperty("sequence").objectReferenceValue = data;
             serialized.FindProperty("artwork").objectReferenceValue = artwork;
             serialized.FindProperty("artworkFitter").objectReferenceValue = fitter;
+            serialized.FindProperty("frameOverlay").objectReferenceValue = frameOverlay;
+            serialized.FindProperty("frameOverlayFitter").objectReferenceValue = overlayFitter;
+            serialized.FindProperty("frameOverlayGroup").objectReferenceValue = overlayGroup;
             serialized.FindProperty("caption").objectReferenceValue = caption.TextMesh;
             serialized.FindProperty("legacyCaption").objectReferenceValue = caption.UiText;
             serialized.FindProperty("progressFill").objectReferenceValue = fill;
@@ -908,16 +926,52 @@ namespace TheDeserter.EditorTools
             return builder.ToString();
         }
 
+        static Sprite LoadOrCreateWhiteSprite()
+        {
+            string assetPath = PlaceholderFolder + "/UiWhite.png";
+            string absolute = Path.Combine(Directory.GetParent(Application.dataPath).FullName, assetPath);
+            if (!File.Exists(absolute))
+                return WriteSprite(assetPath, IntroPlaceholderPainter.PaintWhitePng(), true);
+
+            return LoadArtSprite(assetPath, true);
+        }
+
+        static Sprite LoadArtSprite(string assetPath, bool pointFilter)
+        {
+            if (AssetImporter.GetAtPath(assetPath) == null)
+            {
+                throw new InvalidOperationException(
+                    "Missing intro art at " + assetPath + ". The stills ship in Assets/Art/Intro.");
+            }
+
+            ApplySpriteImporter(assetPath, pointFilter);
+            Sprite sprite = AssetDatabase.LoadAssetAtPath<Sprite>(assetPath);
+            if (sprite == null)
+                throw new InvalidOperationException("Unity did not import a sprite at " + assetPath);
+
+            return sprite;
+        }
+
+        static Sprite LoadArtSprite(string assetPath)
+        {
+            return LoadArtSprite(assetPath, false);
+        }
+
         static Sprite WriteSprite(string assetPath, byte[] png, bool pointFilter)
         {
             string absolute = Path.Combine(Directory.GetParent(Application.dataPath).FullName, assetPath);
             Directory.CreateDirectory(Path.GetDirectoryName(absolute));
             File.WriteAllBytes(absolute, png);
             AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceUpdate);
+            ApplySpriteImporter(assetPath, pointFilter);
+            return AssetDatabase.LoadAssetAtPath<Sprite>(assetPath);
+        }
 
+        static void ApplySpriteImporter(string assetPath, bool pointFilter)
+        {
             var importer = AssetImporter.GetAtPath(assetPath) as TextureImporter;
             if (importer == null)
-                return null;
+                return;
 
             importer.textureType = TextureImporterType.Sprite;
             importer.spriteImportMode = SpriteImportMode.Single;
@@ -948,7 +1002,6 @@ namespace TheDeserter.EditorTools
             settings.wrapMode = TextureWrapMode.Clamp;
             importer.SetTextureSettings(settings);
             importer.SaveAndReimport();
-            return AssetDatabase.LoadAssetAtPath<Sprite>(assetPath);
         }
 
         static void EnsureFolder(string assetPath)

@@ -21,5 +21,16 @@ namespace TheDeserter.Intro
         [Min(0.1f)]
         [Tooltip("Seconds before this frame advances on its own.")]
         public float durationSeconds = DefaultDurationSeconds;
+
+        [Tooltip("Optional sprite that fades in over this still. Empty means no overlay.")]
+        public Sprite overlay;
+
+        [Min(0f)]
+        [Tooltip("Seconds after the still appears before its overlay starts to fade in.")]
+        public float overlayDelaySeconds = 1.4f;
+
+        [Min(0.05f)]
+        [Tooltip("Seconds the overlay takes to fade from invisible to opaque.")]
+        public float overlayFadeSeconds = 0.8f;
     }
 }

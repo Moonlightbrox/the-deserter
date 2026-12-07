@@ -23,6 +23,9 @@ namespace TheDeserter.Intro
         [SerializeField] AspectRatioFitter artworkFitter;
         [SerializeField] TMP_Text caption;
         [SerializeField] Text legacyCaption;
+        [SerializeField] Image frameOverlay;
+        [SerializeField] AspectRatioFitter frameOverlayFitter;
+        [SerializeField] CanvasGroup frameOverlayGroup;
         [SerializeField] Image progressFill;
         [SerializeField] CanvasGroup fadeOverlay;
 
@@ -33,6 +36,8 @@ namespace TheDeserter.Intro
 
         bool acceptingInput;
         bool advanceRequested;
+        bool overlayNeedsReveal;
+        bool revealOverlayNow;
         Coroutine routine;
 
         void Awake()
@@ -64,11 +69,18 @@ namespace TheDeserter.Intro
 
         /// <summary>
         /// Ends the current still early. Presses during a fade are ignored.
+        /// A press before this frame's overlay is visible reveals the overlay instead.
         /// </summary>
         public void RequestAdvance()
         {
             if (!acceptingInput)
                 return;
+
+            if (overlayNeedsReveal)
+            {
+                revealOverlayNow = true;
+                return;
+            }
 
             advanceRequested = true;
         }
@@ -98,19 +110,7 @@ namespace TheDeserter.Intro
                     yield return Fade(1f, 0f);
                 }
 
-                advanceRequested = false;
-                acceptingInput = true;
-                float duration = DurationOf(index);
-                float elapsed = 0f;
-                while (elapsed < duration && !advanceRequested)
-                {
-                    elapsed += Mathf.Min(Time.unscaledDeltaTime, 0.1f);
-                    SetProgress(elapsed / duration);
-                    yield return null;
-                }
-
-                acceptingInput = false;
-                SetProgress(1f);
+                yield return HoldFrame(index);
             }
 
             yield return Fade(0f, 1f);
@@ -147,6 +147,84 @@ namespace TheDeserter.Intro
                 caption.text = value;
             if (legacyCaption != null)
                 legacyCaption.text = value;
+
+            bool hasOverlay = frame.overlay != null && frameOverlay != null && frameOverlayGroup != null;
+            if (frameOverlay != null)
+            {
+                frameOverlay.sprite = hasOverlay ? frame.overlay : null;
+                frameOverlay.color = Color.white;
+                frameOverlay.enabled = hasOverlay;
+                frameOverlay.raycastTarget = false;
+            }
+
+            if (frameOverlayFitter != null && hasOverlay && frame.overlay.rect.height > 0.01f)
+                frameOverlayFitter.aspectRatio = frame.overlay.rect.width / frame.overlay.rect.height;
+
+            if (frameOverlayGroup != null)
+            {
+                frameOverlayGroup.alpha = 0f;
+                frameOverlayGroup.blocksRaycasts = false;
+                frameOverlayGroup.interactable = false;
+            }
+
+            overlayNeedsReveal = hasOverlay;
+            revealOverlayNow = false;
+        }
+
+        IEnumerator HoldFrame(int index)
+        {
+            IntroFrame frame = sequence.GetFrame(index);
+            float duration = DurationOf(index);
+            float delay = frame.overlayDelaySeconds < 0f ? 0f : frame.overlayDelaySeconds;
+            float overlayFade = frame.overlayFadeSeconds < 0.05f ? 0.05f : frame.overlayFadeSeconds;
+            float elapsed = 0f;
+            float fadeElapsed = -1f;
+
+            advanceRequested = false;
+            acceptingInput = true;
+
+            while (!advanceRequested)
+            {
+                float step = Mathf.Min(Time.unscaledDeltaTime, 0.1f);
+                elapsed += step;
+
+                if (overlayNeedsReveal)
+                {
+                    if (revealOverlayNow)
+                    {
+                        SetOverlayAlpha(1f);
+                        overlayNeedsReveal = false;
+                        revealOverlayNow = false;
+                    }
+                    else if (elapsed >= delay)
+                    {
+                        if (fadeElapsed < 0f)
+                            fadeElapsed = 0f;
+
+                        fadeElapsed += step;
+                        float blend = Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(fadeElapsed / overlayFade));
+                        SetOverlayAlpha(blend);
+                        if (blend >= 1f)
+                            overlayNeedsReveal = false;
+                    }
+                }
+
+                SetProgress(Mathf.Clamp01(elapsed / duration));
+                if (elapsed >= duration && !overlayNeedsReveal)
+                    break;
+
+                yield return null;
+            }
+
+            acceptingInput = false;
+            revealOverlayNow = false;
+            SetProgress(1f);
+        }
+
+        void SetOverlayAlpha(float alpha)
+        {
+            if (frameOverlayGroup != null)
+                frameOverlayGroup.alpha = Mathf.Clamp01(alpha);
         }
 
         void SetProgress(float value)
